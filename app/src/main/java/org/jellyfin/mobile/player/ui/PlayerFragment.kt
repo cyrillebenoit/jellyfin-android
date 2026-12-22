@@ -3,7 +3,6 @@ package org.jellyfin.mobile.player.ui
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
@@ -94,21 +93,6 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
      */
     private val orientationListener: OrientationEventListener by lazy { SmartOrientationListener(requireActivity()) }
 
-    /**
-     * Keeps the source rect hint of the auto-enter Picture-in-Picture params in sync with the video position.
-     */
-    private val pipLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-        updatePictureInPictureParams()
-    }
-
-    /**
-     * Whether playback is running or about to resume, i.e. leaving the app should start Picture-in-Picture.
-     */
-    private val isPlaybackActive: Boolean
-        get() = viewModel.playerOrNull?.run {
-            playWhenReady && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)
-        } == true
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -122,7 +106,6 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
             if (player == null && !(AndroidVersion.isAtLeastN && requireActivity().isInPictureInPictureMode)) {
                 parentFragmentManager.popBackStack()
             }
-            updatePictureInPictureParams()
         }
         viewModel.playerState.observe(this) { playerState ->
             val isPlaying = viewModel.playerOrNull?.isPlaying == true
@@ -149,7 +132,6 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
             // Update title and player menus
             toolbar.title = mediaSource.getName(requireContext())
             playerMenus?.onQueueItemChanged(mediaSource, viewModel.queueManager.hasNext())
-            updatePictureInPictureParams()
         }
 
         // Handle fragment arguments, extract playback options and start playback
@@ -224,7 +206,11 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         // Handle toolbar back button
         toolbar.setNavigationOnClickListener { parentFragmentManager.popBackStack() }
 
-        playerView.findViewById<View>(Media3R.id.exo_content_frame).addOnLayoutChangeListener(pipLayoutListener)
+        // Keep the PiP source rect in sync with the video position
+        val contentFrame: View = playerView.findViewById(Media3R.id.exo_content_frame)
+        contentFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updatePictureInPictureParams()
+        }
 
         // Create playback menus
         playerMenus = PlayerMenus(this, playerBinding, playerControlsBinding)
@@ -397,8 +383,8 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     }
 
     fun onUserLeaveHint() {
-        // On Android 12+, the system enters PiP by itself during active playback (see setAutoEnterEnabled)
-        if (AndroidVersion.isAtLeastS && isPlaybackActive) return
+        // Android 12+ enters PiP automatically, see setAutoEnterEnabled
+        if (AndroidVersion.isAtLeastS) return
 
         if (AndroidVersion.isAtLeastN && viewModel.playerOrNull != null) {
             requireActivity().enterPictureInPicture()
@@ -416,41 +402,31 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun buildPictureInPictureParams(): PictureInPictureParams {
-        val builder = PictureInPictureParams.Builder()
-        with(builder) {
-            val aspectRational = currentVideoStream?.aspectRational?.let { aspectRational ->
-                when {
-                    aspectRational < PIP_MIN_RATIONAL -> PIP_MIN_RATIONAL
-                    aspectRational > PIP_MAX_RATIONAL -> PIP_MAX_RATIONAL
-                    else -> aspectRational
-                }
-            }
-            setAspectRatio(aspectRational)
-            val contentFrame: View = playerView.findViewById(Media3R.id.exo_content_frame)
-            val contentRect = with(contentFrame) {
-                val (x, y) = intArrayOf(0, 0).also(::getLocationInWindow)
-                Rect(x, y, x + width, y + height)
-            }
-            setSourceRectHint(contentRect)
-            if (AndroidVersion.isAtLeastS) {
-                setAutoEnterEnabled(isPlaybackActive)
+    private fun buildPictureInPictureParams() = PictureInPictureParams.Builder().apply {
+        val aspectRational = currentVideoStream?.aspectRational?.let { aspectRational ->
+            when {
+                aspectRational < PIP_MIN_RATIONAL -> PIP_MIN_RATIONAL
+                aspectRational > PIP_MAX_RATIONAL -> PIP_MAX_RATIONAL
+                else -> aspectRational
             }
         }
-        return builder.build()
-    }
+        setAspectRatio(aspectRational)
+        val contentFrame: View = playerView.findViewById(Media3R.id.exo_content_frame)
+        val contentRect = with(contentFrame) {
+            val (x, y) = intArrayOf(0, 0).also(::getLocationInWindow)
+            Rect(x, y, x + width, y + height)
+        }
+        setSourceRectHint(contentRect)
+        if (AndroidVersion.isAtLeastS) {
+            setAutoEnterEnabled(viewModel.playerOrNull?.playWhenReady == true)
+        }
+    }.build()
 
-    /**
-     * Android 12+ needs the params ahead of time to enter PiP on the home gesture.
-     */
     private fun updatePictureInPictureParams() {
-        if (!AndroidVersion.isAtLeastS || _playerBinding == null) return
-        val activity = activity ?: return
-        if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        // Don't move the source rect hint while in PiP, it's needed for the exit animation
-        if (activity.isInPictureInPictureMode) return
-
-        activity.setPictureInPictureParams(buildPictureInPictureParams())
+        // The source rect must not change while in PiP, it's used for the exit animation
+        if (AndroidVersion.isAtLeastS && !requireActivity().isInPictureInPictureMode) {
+            requireActivity().setPictureInPictureParams(buildPictureInPictureParams())
+        }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
@@ -458,9 +434,6 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         if (isInPictureInPictureMode) {
             playerMenus?.dismissPlaybackInfo()
             playerLockScreenHelper.hideUnlockButton()
-        } else {
-            // Playback state may have changed while in PiP
-            updatePictureInPictureParams()
         }
     }
 
@@ -481,14 +454,11 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
 
     override fun onDestroyView() {
         super.onDestroyView()
-        // Auto-enter is an activity-wide setting, don't let the rest of the app go into PiP
-        if (AndroidVersion.isAtLeastS &&
-            requireActivity().packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-        ) {
+        // Auto-enter applies to the whole activity, disable it when leaving the player
+        if (AndroidVersion.isAtLeastS) {
             val params = PictureInPictureParams.Builder().setAutoEnterEnabled(false).build()
             requireActivity().setPictureInPictureParams(params)
         }
-        playerView.findViewById<View>(Media3R.id.exo_content_frame).removeOnLayoutChangeListener(pipLayoutListener)
 
         // Detach player from PlayerView
         playerView.player = null
